@@ -68,7 +68,6 @@ DEFAULT_PROVIDER = (_optional_env("LLM_PROVIDER", "SUUPER_LLM_PROVIDER") or "ope
 OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
-# ChatGPT Plus/Pro subscription support follows pi's OpenAI Codex provider:
 # OAuth access tokens are sent to chatgpt.com/backend-api/codex/responses,
 # along with the ChatGPT account id extracted from the JWT.
 OPENAI_CODEX_DEFAULT_BASE_URL = "https://chatgpt.com/backend-api"
@@ -78,9 +77,6 @@ OPENAI_CODEX_JWT_CLAIM_PATH = "https://api.openai.com/auth"
 OPENAI_CODEX_AUTH_PROVIDER_ID = "openai-codex"
 OPENAI_CODEX_TOKEN_REFRESH_SKEW_MS = 60_000
 
-# Same price metadata as pi's generated OpenAI Codex catalog at the time this
-# provider was added. These are only used for token accounting display; your
-# ChatGPT subscription is not billed through this script.
 OPENAI_CODEX_PRICES_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-5.3-codex-spark": (1.75, 14.0),
     "gpt-5.4": (2.5, 15.0),

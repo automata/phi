@@ -1,6 +1,6 @@
-# phi
+# φ
 
-Phi is an open source Swiss army knife for AI coding. Minimalist and modular, you can run it in
+Phi is an open source *Swiss army knife* for AI coding. Minimalist and modular, you can run it in
 a Jupyter notebook to research neurosymbolic training loops mixing system-1 and system-2 models;
 or you can run it as a replacement to Claude Code.
 
@@ -10,7 +10,7 @@ It's also an educational project, built in the public, demystifying how AI agent
 
 - [ ] Minimalist and modular: run it in a Jupyter notebook, in a training loop or as a standalone AI coding agent CLI
 - [ ] RLM-inspired Python REPL as a tool
-- [ ] Continual Harness: skills, subagents, tools, memory, etc are considered as first actors and can be manipulated by the agent
+- [ ] Continual Harness: skills, subagents, tools, memory, etc are considered as firtst actors and can be manipulated by the agent
 - [ ] Enables neurosymbolic training loops: mix system-1 and system-2 while seeing the agent as a black box
 - [ ] Enables code factories
 - [ ] Sessions stored as JSONL tree, available to the harness to query and manipulate it

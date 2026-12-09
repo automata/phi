@@ -222,3 +222,4 @@ __marimo__/
 ## Phi
 .phi/
 internal-docs/
+.DS_Store

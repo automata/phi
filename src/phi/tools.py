@@ -1,14 +1,9 @@
-import json
-import os
 import queue
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
 
 tools = [
     {
@@ -72,11 +67,13 @@ tools = [
 def tool_read(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
 
+
 def tool_write(path: str, content: str) -> str:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     return f"wrote {path}"
+
 
 def tool_edit(path: str, old_text: str, new_text: str) -> str:
     p = Path(path)
@@ -85,6 +82,7 @@ def tool_edit(path: str, old_text: str, new_text: str) -> str:
         return "edit failed: old_text not found"
     p.write_text(original.replace(old_text, new_text, 1), encoding="utf-8")
     return f"edited {path}"
+
 
 def tool_bash(command: str, timeout: float = 30) -> Generator[str, None, None]:
     """Run a shell command and yield stdout/stderr lines as they arrive."""
@@ -111,7 +109,10 @@ def tool_bash(command: str, timeout: float = 30) -> Generator[str, None, None]:
         )
 
         streams = [stream for stream in (process.stdout, process.stderr) if stream is not None]
-        threads = [threading.Thread(target=enqueue_lines, args=(stream,), daemon=True) for stream in streams]
+        threads = [
+            threading.Thread(target=enqueue_lines, args=(stream,), daemon=True)
+            for stream in streams
+        ]
         for thread in threads:
             thread.start()
 
@@ -165,5 +166,3 @@ def execute_tool(name: str, args: dict) -> str | Generator[str, None, None]:
         return f"unknown tool: {name}"
     except Exception as e:
         return f"tool error: {e}"
-
-

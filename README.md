@@ -24,6 +24,12 @@ It's also an educational project, built in the public, demystifying how AI agent
 uv venv
 source .venv/bin/activate
 uv pip install -e .
+
+# Optional development tools
+uv pip install -e '.[dev]'
+
+# Optional persistent RLM kernel support
+uv pip install -e '.[rlm]'
 ```
 
 Then run with:
@@ -31,4 +37,19 @@ Then run with:
 ```bash
 phi
 ```
+
+### OpenAI Codex authentication
+
+Start Phi and run `/login`. It prompts for a provider:
+
+```text
+/login
+1. OpenRouter (API key)
+2. OpenAI subscription (OAuth)
+```
+
+You can also use `/login openrouter` or `/login openai-codex`. OpenRouter keys
+are stored in `~/.phi/auth.json`; OpenAI subscription login opens the
+authorization page, receives the local browser callback, and stores refreshable
+OAuth credentials there.
 

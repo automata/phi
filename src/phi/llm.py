@@ -10,32 +10,10 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal
 
-from dotenv import load_dotenv
 from openai import OpenAI
 
+from .config import PhiConfig, load_config
 from .tools import execute_tool, tools
-
-
-def _load_local_dotenv() -> None:
-    """Load .env from the working directory or this src-layout project root."""
-    candidates = [Path.cwd() / ".env"]
-    here = Path(__file__).resolve()
-    # Editable installs from this repository resolve to <repo>/src/phi/llm.py.
-    candidates.extend(parent / ".env" for parent in here.parents)
-
-    seen: set[Path] = set()
-    for path in candidates:
-        if path in seen:
-            continue
-        seen.add(path)
-        if path.exists():
-            load_dotenv(path)
-            return
-
-    load_dotenv()
-
-
-_load_local_dotenv()
 
 APP_NAME = "phi"
 try:
@@ -61,9 +39,26 @@ def _required_env(*names: str) -> str:
     raise RuntimeError(f"missing required environment variable: {' or '.join(names)}")
 
 
-MODEL = _required_env("MODEL", "SUUPER_MODEL")
-SYSTEM_PROMPT = _required_env("SYSTEM_PROMPT", "SUUPER_SYSTEM_PROMPT")
-DEFAULT_PROVIDER = (_optional_env("LLM_PROVIDER", "SUUPER_LLM_PROVIDER") or "openrouter").lower()
+# These compatibility globals are populated by ``configure``. They stay
+# inert at import time so importing Phi does not read dotenv files or require
+# credentials. The CLI calls ``load_config`` and then ``configure`` explicitly.
+MODEL = ""
+SYSTEM_PROMPT = ""
+DEFAULT_PROVIDER = "openrouter"
+
+
+def configure(config: PhiConfig) -> None:
+    """Apply explicitly loaded non-secret settings to the legacy provider path."""
+    global MODEL, SYSTEM_PROMPT, DEFAULT_PROVIDER
+    global _openrouter_client, _openai_codex_credentials
+
+    MODEL = config.model
+    SYSTEM_PROMPT = config.system_prompt
+    DEFAULT_PROVIDER = config.provider
+    # Do not retain a client or token from a previous application configuration.
+    _openrouter_client = None
+    _openai_codex_credentials = None
+
 
 OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
@@ -116,7 +111,7 @@ def _provider_model_id(model: str, provider: ProviderName | None = None) -> str:
     if provider == "openai-codex":
         for prefix in ("openai-codex/", "codex/"):
             if model.startswith(prefix):
-                return model[len(prefix):]
+                return model[len(prefix) :]
     return model
 
 
@@ -129,9 +124,15 @@ def _get_openrouter_client() -> OpenAI:
     global _openrouter_client
 
     if _openrouter_client is None:
+        api_key = _optional_env("OPENROUTER_API_KEY") or _load_openrouter_api_key()
+        if not api_key:
+            raise RuntimeError(
+                "missing OpenRouter credentials: set OPENROUTER_API_KEY or run "
+                "`/login openrouter`"
+            )
         _openrouter_client = OpenAI(
             base_url=_optional_env("OPENROUTER_BASE_URL") or OPENROUTER_DEFAULT_BASE_URL,
-            api_key=_required_env("OPENROUTER_API_KEY"),
+            api_key=api_key,
         )
     return _openrouter_client
 
@@ -179,7 +180,9 @@ def _openai_codex_auth_file_candidates() -> list[Path]:
         return [Path(explicit).expanduser()]
 
     candidates = [Path.cwd() / ".phi" / "auth.json"]
-    # Prefer project-local phi auth when run from this repo, then home phi auth.
+    # Prefer project-local Phi auth when run from this repo, then Phi's global
+    # store. Credentials created by /login must take precedence over an older
+    # credential copied from another OAuth client.
     try:
         here = Path(__file__).resolve()
         candidates.append(here.parents[1] / ".phi" / "auth.json")
@@ -200,9 +203,12 @@ def _openai_codex_auth_file_candidates() -> list[Path]:
 
 
 def _openai_codex_credentials_from_auth(auth: dict[str, Any]) -> dict[str, Any] | None:
-    entry = auth.get(OPENAI_CODEX_AUTH_PROVIDER_ID) if OPENAI_CODEX_AUTH_PROVIDER_ID in auth else auth
+    entry = (
+        auth.get(OPENAI_CODEX_AUTH_PROVIDER_ID) if OPENAI_CODEX_AUTH_PROVIDER_ID in auth else auth
+    )
     if isinstance(entry, dict) and entry.get("access"):
         return entry
+
     return None
 
 
@@ -233,7 +239,9 @@ def _load_openai_codex_auth_file() -> tuple[Path, dict[str, Any], dict[str, Any]
     return None
 
 
-def _save_openai_codex_auth_file(path: Path, auth: dict[str, Any], credentials: dict[str, Any]) -> None:
+def _save_openai_codex_auth_file(
+    path: Path, auth: dict[str, Any], credentials: dict[str, Any]
+) -> None:
     auth[OPENAI_CODEX_AUTH_PROVIDER_ID] = {"type": "oauth", **credentials}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(auth, indent=2) + "\n")
@@ -241,6 +249,73 @@ def _save_openai_codex_auth_file(path: Path, auth: dict[str, Any], credentials: 
         path.chmod(0o600)
     except OSError:
         pass
+
+
+def _load_openrouter_api_key() -> str | None:
+    """Load an OpenRouter API key from Phi's local credential files."""
+    for path in _openai_codex_auth_file_candidates():
+        if not path.exists():
+            continue
+        try:
+            auth = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(auth, dict):
+            continue
+        entry = auth.get("openrouter")
+        if isinstance(entry, dict) and isinstance(entry.get("key"), str) and entry["key"]:
+            return entry["key"]
+        if isinstance(entry, str) and entry:
+            return entry
+    return None
+
+
+def save_openrouter_api_key(api_key: str) -> None:
+    """Persist an OpenRouter API key in Phi's local provider store."""
+    value = api_key.strip()
+    if not value:
+        raise RuntimeError("OpenRouter API key must not be empty")
+
+    explicit = _optional_env("OPENAI_CODEX_AUTH_FILE", "PHI_AUTH_FILE")
+    path = Path(explicit).expanduser() if explicit else Path.home() / ".phi" / "auth.json"
+    auth: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"unable to read Phi auth file: {path}") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Phi auth file must contain a JSON object: {path}")
+        auth = loaded
+    auth["openrouter"] = {"type": "api_key", "key": value}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(auth, indent=2) + "\n")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+    global _openrouter_client
+    _openrouter_client = None
+
+
+def save_openai_codex_credentials(credentials: dict[str, Any]) -> None:
+    """Persist credentials produced by an interactive OpenAI Codex login."""
+    explicit = _optional_env("OPENAI_CODEX_AUTH_FILE", "PHI_AUTH_FILE")
+    path = Path(explicit).expanduser() if explicit else Path.home() / ".phi" / "auth.json"
+    auth: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"unable to read OpenAI Codex auth file: {path}") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"OpenAI Codex auth file must contain a JSON object: {path}")
+        auth = loaded
+    _save_openai_codex_auth_file(path, auth, credentials)
+
+    global _openai_codex_credentials
+    _openai_codex_credentials = credentials
 
 
 def _refresh_openai_codex_credentials(refresh_token: str) -> dict[str, Any]:
@@ -266,6 +341,15 @@ def _refresh_openai_codex_credentials(refresh_token: str) -> dict[str, Any]:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            error_code = json.loads(detail).get("error", {}).get("code")
+        except (json.JSONDecodeError, AttributeError):
+            error_code = None
+        if error_code == "invalid_refresh_token":
+            raise RuntimeError(
+                "OpenAI Codex refresh token is invalid or revoked; run "
+                "`/login openai-codex` in Phi and retry"
+            ) from exc
         raise RuntimeError(f"OpenAI Codex token refresh failed ({exc.code}): {detail}") from exc
 
     access = data.get("access_token")
@@ -294,10 +378,14 @@ def _openai_codex_credentials_expired(credentials: dict[str, Any]) -> bool:
 def _get_openai_codex_credentials() -> dict[str, Any]:
     global _openai_codex_credentials
 
-    if _openai_codex_credentials and not _openai_codex_credentials_expired(_openai_codex_credentials):
+    if _openai_codex_credentials and not _openai_codex_credentials_expired(
+        _openai_codex_credentials
+    ):
         return _openai_codex_credentials
 
-    access = _optional_env("OPENAI_CODEX_ACCESS_TOKEN", "OPENAI_CODEX_OAUTH_TOKEN", "OPENAI_CODEX_API_KEY")
+    access = _optional_env(
+        "OPENAI_CODEX_ACCESS_TOKEN", "OPENAI_CODEX_OAUTH_TOKEN", "OPENAI_CODEX_API_KEY"
+    )
     refresh = _optional_env("OPENAI_CODEX_REFRESH_TOKEN")
     if access:
         credentials = {
@@ -330,7 +418,9 @@ def _get_openai_codex_credentials() -> dict[str, Any]:
         if _openai_codex_credentials_expired(credentials):
             refresh_token = credentials.get("refresh")
             if not refresh_token:
-                raise RuntimeError("OpenAI Codex auth.json token is expired and has no refresh token")
+                raise RuntimeError(
+                    "OpenAI Codex auth.json token is expired and has no refresh token"
+                )
             credentials = _refresh_openai_codex_credentials(str(refresh_token))
             _save_openai_codex_auth_file(path, auth, credentials)
         if not credentials.get("accountId"):
@@ -465,9 +555,9 @@ def _usage_from_response(usage: Any) -> Usage:
         float(provider_cost)
         if provider_cost is not None
         else (
-            prompt_tokens * INPUT_COST_PER_1M_TOKENS
-            + completion_tokens * OUTPUT_COST_PER_1M_TOKENS
-        ) / 1_000_000
+            prompt_tokens * INPUT_COST_PER_1M_TOKENS + completion_tokens * OUTPUT_COST_PER_1M_TOKENS
+        )
+        / 1_000_000
     )
 
     return {
@@ -484,8 +574,7 @@ def _usage_from_codex_response(response: dict[str, Any] | None) -> Usage:
     output_tokens = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
     total_tokens = int(usage.get("total_tokens") or input_tokens + output_tokens)
     cost_usd = (
-        input_tokens * INPUT_COST_PER_1M_TOKENS
-        + output_tokens * OUTPUT_COST_PER_1M_TOKENS
+        input_tokens * INPUT_COST_PER_1M_TOKENS + output_tokens * OUTPUT_COST_PER_1M_TOKENS
     ) / 1_000_000
     return {
         "prompt_tokens": input_tokens,
@@ -507,10 +596,12 @@ def _format_usage(label: str, usage: Usage) -> str:
 
 def _text_chunks(text: str, size: int = 1000) -> Generator[str, None, None]:
     for i in range(0, len(text), size):
-        yield text[i:i + size]
+        yield text[i : i + size]
 
 
-def _stream_tool_result(result: str | Generator[str, None, None]) -> Generator[StreamChunk, None, str]:
+def _stream_tool_result(
+    result: str | Generator[str, None, None],
+) -> Generator[StreamChunk, None, str]:
     if isinstance(result, str):
         for chunk in _text_chunks(result):
             yield ("tool_result", chunk)
@@ -527,7 +618,9 @@ def _stream_tool_result(result: str | Generator[str, None, None]) -> Generator[S
     return "".join(parts)
 
 
-def _stream_openrouter_assistant_message(model_id: str, tools: list, messages: list) -> Generator[StreamChunk, None, dict[str, Any]]:
+def _stream_openrouter_assistant_message(
+    model_id: str, tools: list, messages: list
+) -> Generator[StreamChunk, None, dict[str, Any]]:
     response = _get_openrouter_client().chat.completions.create(
         model=model_id,
         messages=messages,
@@ -625,7 +718,12 @@ def _codex_input(messages: list) -> list[dict[str, Any]]:
             continue
 
         if role == "user":
-            inputs.append({"role": "user", "content": [{"type": "input_text", "text": _message_text(message)}]})
+            inputs.append(
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": _message_text(message)}],
+                }
+            )
         elif role == "assistant":
             content = _message_text(message)
             if content:
@@ -736,7 +834,12 @@ def _iter_sse_json(response: Any) -> Generator[dict[str, Any], None, None]:
         yield event
 
 
-def _codex_tool_key(event: dict[str, Any], item: dict[str, Any] | None, output_index_to_key: dict[int, str], current_key: str | None) -> str:
+def _codex_tool_key(
+    event: dict[str, Any],
+    item: dict[str, Any] | None,
+    output_index_to_key: dict[int, str],
+    current_key: str | None,
+) -> str:
     for value in ((item or {}).get("id"), (item or {}).get("call_id"), event.get("item_id")):
         if value:
             return str(value)
@@ -750,7 +853,9 @@ def _codex_tool_key(event: dict[str, Any], item: dict[str, Any] | None, output_i
     return "tool:0"
 
 
-def _stream_openai_codex_assistant_message(model_id: str, openai_chat_tools: list, messages: list) -> Generator[StreamChunk, None, dict[str, Any]]:
+def _stream_openai_codex_assistant_message(
+    model_id: str, openai_chat_tools: list, messages: list
+) -> Generator[StreamChunk, None, dict[str, Any]]:
     credentials = _get_openai_codex_credentials()
     token = str(credentials["access"])
     account_id = str(credentials.get("accountId") or _openai_codex_account_id(token))
@@ -778,7 +883,9 @@ def _stream_openai_codex_assistant_message(model_id: str, openai_chat_tools: lis
     usage = _empty_usage()
 
     try:
-        response_context = urllib.request.urlopen(request, timeout=float(_optional_env("OPENAI_CODEX_TIMEOUT") or 600))
+        response_context = urllib.request.urlopen(
+            request, timeout=float(_optional_env("OPENAI_CODEX_TIMEOUT") or 600)
+        )
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"OpenAI Codex request failed ({exc.code}): {detail}") from exc
@@ -790,7 +897,11 @@ def _stream_openai_codex_assistant_message(model_id: str, openai_chat_tools: lis
             if event_type == "error":
                 raise RuntimeError(f"OpenAI Codex error: {event.get('message') or event}")
             if event_type == "response.failed":
-                error = ((event.get("response") or {}).get("error") or {}) if isinstance(event.get("response"), dict) else {}
+                error = (
+                    ((event.get("response") or {}).get("error") or {})
+                    if isinstance(event.get("response"), dict)
+                    else {}
+                )
                 raise RuntimeError(f"OpenAI Codex response failed: {error.get('message') or event}")
 
             if event_type == "response.output_text.delta":
@@ -798,6 +909,15 @@ def _stream_openai_codex_assistant_message(model_id: str, openai_chat_tools: lis
                 if delta:
                     content_parts.append(delta)
                     yield ("assistant", delta)
+                continue
+
+            if event_type in {
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_text.delta",
+            }:
+                delta = str(event.get("delta") or "")
+                if delta:
+                    yield ("thinking", delta)
                 continue
 
             if event_type == "response.output_item.added":
@@ -854,7 +974,11 @@ def _stream_openai_codex_assistant_message(model_id: str, openai_chat_tools: lis
                     combined_id = f"{call_id}|{item_id}" if item_id else call_id
                     tool_call = tool_calls_by_key.setdefault(
                         key,
-                        {"id": combined_id, "type": "function", "function": {"name": "", "arguments": ""}},
+                        {
+                            "id": combined_id,
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
                     )
                     tool_call["id"] = combined_id
                     if item.get("name"):
@@ -867,7 +991,9 @@ def _stream_openai_codex_assistant_message(model_id: str, openai_chat_tools: lis
                 continue
 
             if event_type in {"response.completed", "response.done", "response.incomplete"}:
-                response_data = event.get("response") if isinstance(event.get("response"), dict) else None
+                response_data = (
+                    event.get("response") if isinstance(event.get("response"), dict) else None
+                )
                 usage = _usage_from_codex_response(response_data)
                 break
 
@@ -882,7 +1008,9 @@ def _stream_openai_codex_assistant_message(model_id: str, openai_chat_tools: lis
     return {"message": message, "usage": usage}
 
 
-def _stream_assistant_message(model: str, tools: list, messages: list) -> Generator[StreamChunk, None, dict[str, Any]]:
+def _stream_assistant_message(
+    model: str, tools: list, messages: list
+) -> Generator[StreamChunk, None, dict[str, Any]]:
     provider = _provider_for_model(model)
     model_id = _provider_model_id(model, provider)
     if provider == "openrouter":
@@ -900,10 +1028,7 @@ def prompt(
 ) -> Generator[StreamChunk, None, list]:
     ensure_provider_prices(model)
 
-    messages.append({
-        "role": "user",
-        "content": new_msg
-    })
+    messages.append({"role": "user", "content": new_msg})
 
     prompt_usage = _empty_usage()
 
@@ -973,7 +1098,9 @@ def prompt(
     return messages
 
 
-def run_prompt(new_msg: str, model: str, tools: list, messages: list, usage_totals: Usage | None = None) -> list:
+def run_prompt(
+    new_msg: str, model: str, tools: list, messages: list, usage_totals: Usage | None = None
+) -> list:
     ASSISTANT = "\033[38;5;121m"
     TOOL_CALL = "\033[38;5;16;48;5;214m"
     TOOL_RESULT = "\033[38;5;252;48;5;236m"
@@ -1016,13 +1143,12 @@ def run_prompt(new_msg: str, model: str, tools: list, messages: list, usage_tota
 
 
 if __name__ == "__main__":
+    configure(load_config())
     YELLOW = "\033[93m"
     RESET = "\033[0m"
     print(f"{YELLOW}{APP_NAME}{RESET} v{APP_VERSION}. type 'exit' to quit.\n")
 
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT}
-    ]
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     usage_totals = _empty_usage()
 
     provider = _provider_for_model(MODEL)
